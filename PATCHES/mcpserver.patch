@@ -1,0 +1,584 @@
+diff --git a/src/mcp/McpServer.h b/src/mcp/McpServer.h
+new file mode 100644
+index 00000000..c9a0338c
+--- src/mcp/McpServer.h
++++ b/src/mcp/McpServer.h
+@@ -0,0 +1,95 @@
++#pragma once
++// McpServer.h — MCP Server implementation: JSON-RPC 2.0 over stdio
++// Exposes Fincept internal tools as an MCP server so external AI agents can call them.
++
++#include "core/result/Result.h"
++#include "mcp/McpTypes.h"
++
++#include <QJsonObject>
++#include <QMutex>
++#include <QObject>
++#include <QTextStream>
++
++#include <atomic>
++
++namespace fincept::mcp {
++
++/**
++ * McpServer — MCP Server-side protocol handler.
++ *
++ * Implements the Model Context Protocol server role:
++ *   - Receives JSON-RPC 2.0 requests from stdin
++ *   - Sends JSON-RPC 2.0 responses to stdout
++ *   - Protocol: https://modelcontextprotocol.io/specification
++ *
++ * Supported methods:
++ *   - initialize       → protocol handshake
++ *   - tools/list       → returns all available tools
++ *   - tools/call       → executes a tool and returns result
++ *   - ping             → health check
++ *
++ * Usage:
++ *   FinceptTerminal --mcp-server
++ */
++class McpServer : public QObject {
++    Q_OBJECT
++public:
++    explicit McpServer(QObject* parent = nullptr);
++    ~McpServer() override;
++
++    /// Initialize the server. Must be called before start().
++    void initialize();
++
++    /// Start the stdio message loop (blocks until stop() is called).
++    int run_stdio();
++
++    /// Stop the server gracefully.
++    void stop();
++
++Q_SIGNALS:
++    void server_started();
++    void server_stopped();
++    void tool_called(const QString& tool_name, bool success);
++
++public:
++    // Returns JSON-RPC response (empty = notification, no response sent)
++    QJsonObject handle_message(const QJsonObject& request);
++
++private:
++    QJsonObject handle_initialize(const QJsonObject& params);
++    QJsonObject handle_tools_list(const QJsonObject& params);
++    QJsonObject handle_tools_call(const QJsonObject& params);
++    QJsonObject handle_ping(const QJsonObject& params);
++
++    QJsonObject make_response(const QJsonValue& id, const QJsonObject& result);
++    QJsonObject make_error(const QJsonValue& id, int code, const QString& message,
++                           const QJsonObject& data = QJsonObject{});
++
++    bool parse_message(const QByteArray& line, QJsonObject& out);
++    QJsonArray format_tools_for_mcp();
++
++    static QString extract_server_id(const QString& full_name);
++    static QString extract_tool_name(const QString& full_name);
++
++    bool initialized_ = false;
++    std::atomic<bool> running_{false};
++
++    QMutex tools_mutex_;
++    QJsonArray cached_tool_list_;
++    qint64 tool_list_cache_time_ = 0;
++    static constexpr qint64 TOOL_LIST_CACHE_TTL_MS = 30000;
++
++    QMutex output_mutex_;
++};
++
++// ── Standalone CLI entry point ─────────────────────────────────────────────
++
++/**
++ * Entry point for --mcp-server mode.
++ * Initializes minimal subsystems (no GUI) and runs MCP server on stdio.
++ *
++ * Returns 0 on clean exit, non-zero on error.
++ */
++int run_mcp_server_mode(int argc, char* argv[]);
++
++} // namespace fincept::mcp
+diff --git a/src/mcp/McpServer.cpp b/src/mcp/McpServer.cpp
+new file mode 100644
+index 00000000..0d0d9b4f
+--- src/mcp/McpServer.cpp
++++ b/src/mcp/McpServer.cpp
+@@ -0,0 +1,477 @@
++// McpServer.cpp — MCP Server implementation: JSON-RPC 2.0 over stdio
++
++#include "mcp/McpServer.h"
++
++#include "core/config/AppConfig.h"
++#include "core/config/AppPaths.h"
++#include "core/config/ProfileManager.h"
++#include "core/logging/Logger.h"
++#include "mcp/McpInit.h"
++#include "mcp/McpProvider.h"
++#include "mcp/McpService.h"
++#include "network/http/HttpClient.h"
++#include "services/agents/AgentService.h"
++#include "services/dbnomics/DBnomicsService.h"
++#include "services/economics/EconomicsService.h"
++#include "services/geopolitics/GeopoliticsService.h"
++#include "services/gov_data/GovDataService.h"
++#include "services/ma_analytics/MAAnalyticsService.h"
++#include "services/maritime/MaritimeService.h"
++#include "services/markets/MarketDataService.h"
++#include "services/news/NewsService.h"
++#include "services/polymarket/PolymarketWebSocket.h"
++#include "services/relationship_map/RelationshipMapService.h"
++#include "storage/repositories/SettingsRepository.h"
++#include "storage/sqlite/Database.h"
++#include "storage/sqlite/migrations/MigrationRunner.h"
++#include "trading/DataStreamManager.h"
++#include "trading/ExchangeSessionManager.h"
++
++#include <QCoreApplication>
++#include <QJsonDocument>
++#include <QJsonObject>
++#include <QTextStream>
++#include <unistd.h>
++#include <QEventLoop>
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QMutexLocker>
++#include <QTextStream>
++#include <QTimer>
++
++#include <sys/select.h>
++
++namespace fincept::mcp {
++
++static constexpr const char* TAG = "McpServer";
++static constexpr int JSONRPC_VERSION = 2;
++
++// JSON-RPC error codes
++enum {
++    JSONRPC_PARSE_ERROR       = -32700,
++    JSONRPC_INVALID_REQUEST   = -32600,
++    JSONRPC_METHOD_NOT_FOUND = -32601,
++    JSONRPC_INVALID_PARAMS   = -32602,
++    JSONRPC_INTERNAL_ERROR   = -32603,
++};
++
++// ── McpServer ────────────────────────────────────────────────────────────────
++
++McpServer::McpServer(QObject* parent)
++    : QObject(parent) {}
++
++McpServer::~McpServer() = default;
++
++void McpServer::initialize() {
++    if (initialized_)
++        return;
++    initialized_ = true;
++    LOG_INFO(TAG, "McpServer initialized");
++}
++
++QJsonObject McpServer::make_response(const QJsonValue& id, const QJsonObject& result) {
++    QJsonObject resp;
++    resp["jsonrpc"] = QStringLiteral("2.0");
++    resp["id"] = id;
++    resp["result"] = result;
++    return resp;
++}
++
++QJsonObject McpServer::make_error(const QJsonValue& id, int code, const QString& message,
++                                 const QJsonObject& data) {
++    QJsonObject err;
++    err["code"] = code;
++    err["message"] = message;
++    if (!data.isEmpty())
++        err["data"] = data;
++
++    QJsonObject resp;
++    resp["jsonrpc"] = QStringLiteral("2.0");
++    resp["id"] = id;
++    resp["error"] = err;
++    return resp;
++}
++
++QJsonArray McpServer::format_tools_for_mcp() {
++    QMutexLocker lock(&tools_mutex_);
++    const qint64 now = QDateTime::currentMSecsSinceEpoch();
++
++    if (cached_tool_list_.isEmpty() ||
++        (now - tool_list_cache_time_) > TOOL_LIST_CACHE_TTL_MS) {
++
++        QJsonArray tools;
++        auto all_tools = McpService::instance().get_all_tools();
++        for (const auto& tool : all_tools) {
++            QJsonObject input_schema = tool.input_schema;
++            if (input_schema.isEmpty()) {
++                input_schema = QJsonObject{
++                    {"type", "object"},
++                    {"properties", QJsonObject()}
++                };
++            }
++
++            QJsonObject tool_def;
++            tool_def["name"] = tool.name;
++            tool_def["description"] = tool.description;
++            tool_def["inputSchema"] = input_schema;
++
++            tools.append(tool_def);
++        }
++
++        cached_tool_list_ = tools;
++        tool_list_cache_time_ = now;
++        LOG_INFO(TAG, QString("Refreshed tool list cache: %1 tools").arg(tools.size()));
++    }
++
++    return cached_tool_list_;
++}
++
++QString McpServer::extract_server_id(const QString& full_name) {
++    int pos = full_name.indexOf("__");
++    if (pos <= 0)
++        return QString(INTERNAL_SERVER_ID);
++    return full_name.left(pos);
++}
++
++QString McpServer::extract_tool_name(const QString& full_name) {
++    int pos = full_name.indexOf("__");
++    if (pos < 0 || pos >= full_name.length() - 2)
++        return full_name;
++    return full_name.mid(pos + 2);
++}
++
++bool McpServer::parse_message(const QByteArray& line, QJsonObject& out) {
++    QString trimmed = QString::fromUtf8(line).trimmed();
++    if (trimmed.isEmpty())
++        return false;
++
++    if (trimmed.startsWith("[") || trimmed.startsWith("TODO"))
++        return false;
++
++    QJsonParseError err;
++    QJsonDocument doc = QJsonDocument::fromJson(line, &err);
++    if (err.error != QJsonParseError::NoError) {
++        LOG_WARN(TAG, QString("JSON parse error: %1 | line: %2")
++                           .arg(err.errorString())
++                           .arg(trimmed.left(100)));
++        return false;
++    }
++
++    if (!doc.isObject())
++        return false;
++
++    out = doc.object();
++    return true;
++}
++
++// ── Protocol Handlers ─────────────────────────────────────────────────────
++
++QJsonObject McpServer::handle_initialize(const QJsonObject&) {
++    QJsonObject result;
++    result["protocolVersion"] = "2024-11-05";
++
++    QJsonObject capabilities;
++    QJsonObject tools;
++    tools["listChanged"] = true;
++    capabilities["tools"] = tools;
++    result["capabilities"] = capabilities;
++
++    QJsonObject server_info;
++    server_info["name"] = "fincept-terminal";
++    server_info["version"] = "4.0.2";
++    result["serverInfo"] = server_info;
++
++    initialized_ = true;
++    LOG_INFO(TAG, "MCP client initialized (protocol 2024-11-05)");
++    return result;
++}
++
++QJsonObject McpServer::handle_tools_list(const QJsonObject&) {
++    QJsonObject result;
++    result["tools"] = format_tools_for_mcp();
++    return result;
++}
++
++QJsonObject McpServer::handle_tools_call(const QJsonObject& params) {
++    QString name;
++    QJsonObject arguments;
++
++    if (params.contains("name") && params["name"].isString())
++        name = params["name"].toString();
++
++    if (params.contains("arguments") && params["arguments"].isObject())
++        arguments = params["arguments"].toObject();
++
++    if (name.isEmpty()) {
++        QJsonArray content;
++        content.append(QJsonObject{{"type", "text"}, {"text", "Missing 'name' parameter"}});
++        return QJsonObject{{"content", content}, {"isError", true}};
++    }
++
++    QString server_id = extract_server_id(name);
++    QString tool_name = extract_tool_name(name);
++
++    LOG_INFO(TAG, QString("Executing tool: %1 (server=%2, tool=%3)")
++                       .arg(name).arg(server_id).arg(tool_name));
++
++    ToolResult result = McpService::instance().execute_tool(server_id, tool_name, arguments);
++
++    QJsonArray content;
++    QJsonObject text_obj;
++    text_obj["type"] = "text";
++
++    if (result.success) {
++        if (!result.data.isNull() && !result.data.isUndefined()) {
++            QJsonDocument doc(result.data.toObject().isEmpty()
++                                  ? QJsonDocument(result.data.toArray())
++                                  : QJsonDocument(result.data.toObject()));
++            if (doc.isNull())
++                doc = QJsonDocument(result.data.toObject());
++            text_obj["text"] = QString::fromUtf8(doc.toJson(QJsonDocument::Indented));
++        } else {
++            text_obj["text"] = result.message.isEmpty() ? "OK" : result.message;
++        }
++        content.append(text_obj);
++        return QJsonObject{{"content", content}, {"isError", false}};
++    } else {
++        text_obj["text"] = result.error.isEmpty() ? "Tool execution failed" : result.error;
++        content.append(text_obj);
++        return QJsonObject{{"content", content}, {"isError", true}};
++    }
++}
++
++QJsonObject McpServer::handle_ping(const QJsonObject&) {
++    return QJsonObject{{"pong", true}};
++}
++
++// ── Main stdio loop ─────────────────────────────────────────────────────
++
++QJsonObject McpServer::handle_message(const QJsonObject& request) {
++    LOG_DEBUG(TAG, "handle_message called, method=" + request["method"].toString());
++    if (!request.contains("jsonrpc") || !request.contains("method")) {
++        QJsonValue id_val = request.value("id");
++        if (!id_val.isUndefined()) {
++            return make_error(request["id"], JSONRPC_INVALID_REQUEST, "Invalid JSON-RPC request");
++        }
++        return QJsonObject();
++    }
++
++    QString method = request["method"].toString();
++    QJsonValue id_val = request["id"];  // Works for int/string/null
++    QJsonObject params = request.value("params").toObject();
++
++    // Notifications (no id) — fire and forget
++    if (id_val.isUndefined() || id_val.isNull()) {
++        if (method == "notifications/initialized") {
++            LOG_INFO(TAG, "Received notifications/initialized");
++        }
++        return QJsonObject();
++    }
++
++    QJsonObject result;
++
++    if (method == "initialize") {
++        result = handle_initialize(params);
++    } else if (method == "tools/list") {
++        result = handle_tools_list(params);
++    } else if (method == "tools/call") {
++        result = handle_tools_call(params);
++    } else if (method == "ping") {
++        result = handle_ping(params);
++    } else {
++        return make_error(id_val, JSONRPC_METHOD_NOT_FOUND, "Method not found: " + method);
++    }
++
++    return make_response(id_val, result);
++}
++
++// ── Main stdio loop ─────────────────────────────────────────────────────
++
++int McpServer::run_stdio() {
++    QTextStream out(stdout, QIODevice::WriteOnly);
++
++    // Raw write lambda — bypasses QTextStream/PTY buffering issues
++    auto raw_write = [](const QJsonObject& obj) {
++        QByteArray json = QJsonDocument(obj).toJson(QJsonDocument::Compact);
++        json += "\n";
++        return ::write(1, json.constData(), json.size());
++    };
++
++    running_ = true;
++    initialized_ = true;
++    LOG_INFO(TAG, "MCP Server running on stdio...");
++
++    // Note: server/initialized notification is sent AFTER receiving the
++    // client's "initialized" notification (per MCP protocol order).
++    bool server_initialized_sent = false;
++
++    while (running_) {
++        fd_set read_fds;
++        struct timeval tv;
++        FD_ZERO(&read_fds);
++        FD_SET(fileno(stdin), &read_fds);
++        tv.tv_sec = 0;
++        tv.tv_usec = 100000; // 100ms timeout
++
++        int ret = select(fileno(stdin) + 1, &read_fds, nullptr, nullptr, &tv);
++        if (ret > 0 && FD_ISSET(fileno(stdin), &read_fds)) {
++            char buf[8192];
++            if (fgets(buf, sizeof(buf), stdin) != nullptr) {
++                QByteArray line(buf);
++                if (!line.trimmed().isEmpty()) {
++                    QJsonParseError err;
++                    QJsonDocument doc = QJsonDocument::fromJson(line, &err);
++                    if (err.error == QJsonParseError::NoError && doc.isObject()) {
++                        QJsonObject request = doc.object();
++                        if (request.contains("jsonrpc") && request.contains("method")) {
++                            QJsonObject resp = handle_message(request);
++                            if (!resp.isEmpty()) {
++                                raw_write(resp);
++                            }
++                            // Send server/initialized AFTER the client's initialized notification
++                            if (!server_initialized_sent &&
++                                request.value("method").toString() == "notifications/initialized") {
++                                QJsonObject server_notif;
++                                server_notif["jsonrpc"] = QStringLiteral("2.0");
++                                server_notif["method"] = QStringLiteral("server/initialized");
++                                server_notif["params"] = QJsonObject{
++                                    {QStringLiteral("protocolVersion"), QStringLiteral("2024-11-05")},
++                                    {QStringLiteral("serverInfo"), QJsonObject{{QStringLiteral("name"), QStringLiteral("fincept-terminal")}, {QStringLiteral("version"), QStringLiteral("4.0.2")}}},
++                                    {QStringLiteral("capabilities"), QJsonObject{{QStringLiteral("tools"), QJsonObject{{QStringLiteral("listChanged"), true}}}}}
++                                };
++                                raw_write(server_notif);
++                                server_initialized_sent = true;
++                            }
++                        }
++                    }
++                }
++            } else {
++                break;
++            }
++        }
++
++        QCoreApplication::instance()->processEvents(QEventLoop::ExcludeUserInputEvents);
++    }
++
++    LOG_INFO(TAG, "MCP Server stopped");
++    return 0;
++}
++
++void McpServer::stop() {
++    running_ = false;
++    QCoreApplication::instance()->quit();
++}
++
++} // namespace fincept::mcp
++
++// ── run_mcp_server_mode — outside namespace ──────────────────────────────
++
++int fincept::mcp::run_mcp_server_mode(int argc, char* argv[]) {
++    // ── Suppress Qt debug noise from going to stdout (breaks JSON-RPC) ──
++    qputenv("QT_LOGGING_RULES", "*.debug=false;qtdiag=false");
++
++    // ── Minimal Qt app (no GUI) ─────────────────────────────────────────
++    QCoreApplication app(argc, argv);
++    app.setApplicationName("FinceptTerminal");
++    app.setOrganizationName("Fincept");
++    app.setApplicationVersion("4.0.2");
++
++    // ── Profile from --profile arg ─────────────────────────────────────
++    for (int i = 1; i < argc - 1; ++i) {
++        if (qstrcmp(argv[i], "--profile") == 0) {
++            fincept::ProfileManager::instance().set_active(QString::fromUtf8(argv[i + 1]));
++            break;
++        }
++    }
++    QDir().mkpath(fincept::AppPaths::root());
++
++    // ── Logger ────────────────────────────────────────────────────────
++    fincept::Logger::instance().set_file(fincept::AppPaths::logs() + "/fincept-mcp.log");
++    qInstallMessageHandler([](QtMsgType type, const QMessageLogContext& ctx, const QString& msg) {
++        const char* cat = (ctx.category && *ctx.category) ? ctx.category : "Qt";
++        switch (type) {
++        case QtDebugMsg:    fincept::Logger::instance().debug(cat, msg); break;
++        case QtInfoMsg:     fincept::Logger::instance().info(cat, msg); break;
++        case QtWarningMsg:  fincept::Logger::instance().warn(cat, msg); break;
++        case QtCriticalMsg: fincept::Logger::instance().error(cat, msg); break;
++        case QtFatalMsg:
++            fincept::Logger::instance().error(cat, msg);
++            fincept::Logger::instance().flush_and_close();
++            break;
++        }
++    });
++
++    LOG_INFO("McpServer", "Fincept MCP Server starting...");
++
++    // ── App config ───────────────────────────────────────────────────
++    auto& config = fincept::AppConfig::instance();
++    fincept::HttpClient::instance().set_base_url(config.api_base_url());
++
++    // ── DB ───────────────────────────────────────────────────────────
++    QString db_path = fincept::AppPaths::data() + "/fincept.db";
++    auto db_result = fincept::Database::instance().open(db_path);
++    if (db_result.is_err()) {
++        LOG_ERROR("McpServer", "Failed to open database: " + QString::fromStdString(db_result.error()));
++        return 1;
++    }
++
++    // ── Register migrations ──────────────────────────────────────────
++    fincept::register_migration_v001();
++    fincept::register_migration_v002();
++    fincept::register_migration_v003();
++    fincept::register_migration_v004();
++    fincept::register_migration_v005();
++    fincept::register_migration_v006();
++    fincept::register_migration_v007();
++    fincept::register_migration_v008();
++    fincept::register_migration_v009();
++    fincept::register_migration_v010();
++    fincept::register_migration_v011();
++    fincept::register_migration_v012();
++    fincept::register_migration_v013();
++    fincept::register_migration_v014();
++    fincept::register_migration_v015();
++    fincept::register_migration_v016();
++    fincept::register_migration_v017();
++    fincept::register_migration_v018();
++
++    // ── Services ─────────────────────────────────────────────────────
++    fincept::services::MarketDataService::instance().ensure_registered_with_hub();
++    fincept::services::NewsService::instance().ensure_registered_with_hub();
++    fincept::services::EconomicsService::instance().ensure_registered_with_hub();
++    fincept::services::DBnomicsService::instance().ensure_registered_with_hub();
++    fincept::services::GovDataService::instance().ensure_registered_with_hub();
++    fincept::services::geo::GeopoliticsService::instance().ensure_registered_with_hub();
++    fincept::services::maritime::MaritimeService::instance().ensure_registered_with_hub();
++    fincept::services::RelationshipMapService::instance().ensure_registered_with_hub();
++    fincept::services::ma::MAAnalyticsService::instance().ensure_registered_with_hub();
++    fincept::services::AgentService::instance().ensure_registered_with_hub();
++    fincept::trading::DataStreamManager::instance().ensure_registered_with_hub();
++    fincept::trading::ExchangeSessionManager::instance().ensure_registered_with_hub();
++    fincept::services::polymarket::PolymarketWebSocket::instance().ensure_registered_with_hub();
++
++    // ── Register all MCP tools ───────────────────────────────────────
++    LOG_INFO("McpServer", "Registering MCP tools...");
++    fincept::mcp::initialize_all_tools();
++    LOG_INFO("McpServer", QString("Registered %1 tools total")
++                               .arg(fincept::mcp::McpService::instance().tool_count()));
++
++    // ── Run MCP server ───────────────────────────────────────────────
++    McpServer server;
++    server.initialize();
++
++    LOG_INFO("McpServer", "Fincept MCP Server running on stdio...");
++
++    QObject::connect(&app, &QCoreApplication::aboutToQuit, [&server]() {
++        server.stop();
++    });
++
++    int exit_code = server.run_stdio();
++
++    // Cleanup
++    fincept::mcp::shutdown_mcp();
++    fincept::Database::instance().close();
++
++    LOG_INFO("McpServer", QString("Fincept MCP Server exited with code %1").arg(exit_code));
++    return exit_code;
++}
